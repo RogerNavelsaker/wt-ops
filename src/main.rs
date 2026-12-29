@@ -1,5 +1,8 @@
-use clap::{Args as ClapArgs, Parser, Subcommand};
+use clap::{Args as ClapArgs, CommandFactory, Parser, Subcommand};
 use rayon::prelude::*;
+use rhizome::completions::{CompletionShell, generate_completions};
+use rhizome::output::{Envelope, OutputArgs, OutputMode};
+use rhizome::ui::{DiagnosticLevel, Icon, Style, diagnostic, table};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -7,7 +10,11 @@ use std::process::{Command, ExitCode};
 const WORKSPACE_ROOT: &str = "/workspace";
 
 #[derive(Parser, Debug)]
-#[command(name = "wt-ops", version, about = "Parallel worktree hygiene and cleanup companion for /workspace/<owner>/<repo>/<branch>.")]
+#[command(
+    name = "wt-ops",
+    version,
+    about = "Parallel worktree hygiene and cleanup companion for /workspace/<owner>/<repo>/<branch>."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -19,6 +26,8 @@ enum Commands {
     Status(FilterArgs),
     /// Report (or remove with --apply --yes) clean worktrees whose branch is merged into main.
     Prune(PruneArgs),
+    /// Generate shell completions.
+    Completions { shell: CompletionShell },
 }
 
 #[derive(ClapArgs, Debug)]
@@ -27,8 +36,8 @@ struct FilterArgs {
     owners: Vec<String>,
     #[arg(short, long, default_value_t = 12)]
     jobs: usize,
-    #[arg(long)]
-    json: bool,
+    #[command(flatten)]
+    output: OutputArgs,
 }
 
 #[derive(ClapArgs, Debug)]
@@ -41,12 +50,16 @@ struct PruneArgs {
     yes: bool,
     #[arg(short, long, default_value_t = 12)]
     jobs: usize,
-    #[arg(long)]
-    json: bool,
+    #[command(flatten)]
+    output: OutputArgs,
 }
 
 fn run_git(args: &[&str], cwd: &Path) -> Result<String, String> {
-    let out = Command::new("git").args(args).current_dir(cwd).output().map_err(|e| e.to_string())?;
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
@@ -56,18 +69,27 @@ fn run_git(args: &[&str], cwd: &Path) -> Result<String, String> {
 
 fn discover_worktrees(owners: &[String]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    let Ok(owner_entries) = fs::read_dir(WORKSPACE_ROOT) else { return paths };
+    let Ok(owner_entries) = fs::read_dir(WORKSPACE_ROOT) else {
+        return paths;
+    };
     for o in owner_entries.flatten() {
         let oname = o.file_name().to_string_lossy().into_owned();
-        if !o.path().is_dir() || oname.starts_with('.') || (!owners.is_empty() && !owners.contains(&oname)) {
+        if !o.path().is_dir()
+            || oname.starts_with('.')
+            || (!owners.is_empty() && !owners.contains(&oname))
+        {
             continue;
         }
-        let Ok(repo_entries) = fs::read_dir(o.path()) else { continue };
+        let Ok(repo_entries) = fs::read_dir(o.path()) else {
+            continue;
+        };
         for r in repo_entries.flatten() {
             if !r.path().is_dir() || r.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
-            let Ok(wt_entries) = fs::read_dir(r.path()) else { continue };
+            let Ok(wt_entries) = fs::read_dir(r.path()) else {
+                continue;
+            };
             for w in wt_entries.flatten() {
                 let wp = w.path();
                 if wp.is_dir() && wp.join(".git").exists() && w.file_name() != "main" {
@@ -81,9 +103,16 @@ fn discover_worktrees(owners: &[String]) -> Vec<PathBuf> {
 }
 
 fn inspect_wt(path: &Path) -> serde_json::Value {
-    let branch = run_git(&["rev-parse", "--abbrev-ref", "HEAD"], path).unwrap_or_else(|_| "?".into());
-    let dirty = run_git(&["status", "--porcelain"], path).map(|s| !s.is_empty()).unwrap_or(true);
-    let merged = run_git(&["merge-base", "--is-ancestor", "HEAD", "origin/main"], path).is_ok();
+    let branch =
+        run_git(&["rev-parse", "--abbrev-ref", "HEAD"], path).unwrap_or_else(|_| "?".into());
+    let dirty = run_git(&["status", "--porcelain"], path)
+        .map(|s| !s.is_empty())
+        .unwrap_or(true);
+    let merged = run_git(
+        &["merge-base", "--is-ancestor", "HEAD", "origin/main"],
+        path,
+    )
+    .is_ok();
     serde_json::json!({
         "path": path.to_string_lossy(),
         "branch": branch,
@@ -92,19 +121,62 @@ fn inspect_wt(path: &Path) -> serde_json::Value {
     })
 }
 
+fn output_mode(args: &OutputArgs) -> OutputMode {
+    // Preserve the existing human default even when stdout is redirected.
+    args.resolve_for_terminal(true)
+}
+
+fn print_machine_output<T: serde::Serialize>(data: T, mode: OutputMode) {
+    match mode {
+        OutputMode::Json => println!("{}", serde_json::to_string_pretty(&data).unwrap()),
+        OutputMode::Robot | OutputMode::Toon => {
+            println!("{}", Envelope::success(data).serialize(mode).unwrap());
+        }
+        OutputMode::Human => unreachable!(),
+    }
+}
+
+fn thread_pool(jobs: usize) -> Result<rayon::ThreadPool, ExitCode> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs.max(1))
+        .build()
+        .map_err(|error| {
+            eprintln!(
+                "{}",
+                diagnostic(
+                    DiagnosticLevel::Error,
+                    &format!("could not create thread pool: {error}"),
+                    Style::for_stderr()
+                )
+            );
+            ExitCode::FAILURE
+        })
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Commands::Status(args) => {
             let wts = discover_worktrees(&args.owners);
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(args.jobs.max(1)).build().unwrap();
-            let results: Vec<serde_json::Value> = pool.install(|| wts.par_iter().map(|p| inspect_wt(p)).collect());
-            if args.json {
-                println!("{}", serde_json::to_string_pretty(&results).unwrap());
-            } else {
+            let pool = match thread_pool(args.jobs) {
+                Ok(pool) => pool,
+                Err(code) => return code,
+            };
+            let results: Vec<serde_json::Value> =
+                pool.install(|| wts.par_iter().map(|p| inspect_wt(p)).collect());
+            let mode = output_mode(&args.output);
+            if mode != OutputMode::Human {
+                print_machine_output(&results, mode);
+            } else if !args.output.quiet {
+                let style = Style::for_stdout();
                 for r in &results {
                     println!(
-                        "{} [{}] dirty={} merged={}",
+                        "{} {} [{}] dirty={} merged={}",
+                        style.icon(if r["dirty"].as_bool().unwrap_or(true) {
+                            Icon::Warn
+                        } else {
+                            Icon::Ok
+                        }),
                         r["path"].as_str().unwrap_or(""),
                         r["branch"].as_str().unwrap_or(""),
                         r["dirty"],
@@ -114,28 +186,56 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Commands::Completions { shell } => {
+            generate_completions(&mut Cli::command(), shell, &mut std::io::stdout());
+            ExitCode::SUCCESS
+        }
         Commands::Prune(args) => {
             let wts = discover_worktrees(&args.owners);
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(args.jobs.max(1)).build().unwrap();
-            let results: Vec<serde_json::Value> = pool.install(|| wts.par_iter().map(|p| inspect_wt(p)).collect());
+            let pool = match thread_pool(args.jobs) {
+                Ok(pool) => pool,
+                Err(code) => return code,
+            };
+            let results: Vec<serde_json::Value> =
+                pool.install(|| wts.par_iter().map(|p| inspect_wt(p)).collect());
             let candidates: Vec<&serde_json::Value> = results
                 .iter()
-                .filter(|r| !r["dirty"].as_bool().unwrap_or(true) && r["merged_into_main"].as_bool().unwrap_or(false))
+                .filter(|r| {
+                    !r["dirty"].as_bool().unwrap_or(true)
+                        && r["merged_into_main"].as_bool().unwrap_or(false)
+                })
                 .collect();
             if args.apply && args.yes {
                 for c in &candidates {
                     if let Some(p) = c["path"].as_str() {
-                        let parent = Path::new(p).parent().unwrap_or(Path::new(WORKSPACE_ROOT)).join("main");
+                        let parent = Path::new(p)
+                            .parent()
+                            .unwrap_or(Path::new(WORKSPACE_ROOT))
+                            .join("main");
                         let _ = run_git(&["worktree", "remove", p], &parent);
                         println!("removed {p}");
                     }
                 }
-            } else if args.json {
-                println!("{}", serde_json::to_string_pretty(&candidates).unwrap());
-            } else {
-                println!("Dry-run: {} clean merged worktrees eligible for prune:", candidates.len());
-                for c in &candidates {
-                    println!("  {} [{}]", c["path"].as_str().unwrap_or(""), c["branch"].as_str().unwrap_or(""));
+            } else if output_mode(&args.output) != OutputMode::Human {
+                print_machine_output(&candidates, output_mode(&args.output));
+            } else if !args.output.quiet {
+                let style = Style::for_stdout();
+                println!(
+                    "{} Dry-run: {} clean merged worktrees eligible for prune:",
+                    style.icon(Icon::Info),
+                    candidates.len()
+                );
+                if !candidates.is_empty() {
+                    let rows: Vec<Vec<String>> = candidates
+                        .iter()
+                        .map(|c| {
+                            vec![
+                                c["path"].as_str().unwrap_or("").to_owned(),
+                                c["branch"].as_str().unwrap_or("").to_owned(),
+                            ]
+                        })
+                        .collect();
+                    println!("{}", table(&["Path", "Branch"], &rows));
                 }
             }
             ExitCode::SUCCESS
