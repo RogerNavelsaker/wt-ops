@@ -132,7 +132,7 @@ fn print_machine_output<T: serde::Serialize>(data: T, mode: OutputMode) {
         OutputMode::Robot | OutputMode::Toon => {
             println!("{}", Envelope::success(data).serialize(mode).unwrap());
         }
-        OutputMode::Human => unreachable!(),
+        OutputMode::Table => unreachable!(),
     }
 }
 
@@ -165,7 +165,7 @@ fn main() -> ExitCode {
             let results: Vec<serde_json::Value> =
                 pool.install(|| wts.par_iter().map(|p| inspect_wt(p)).collect());
             let mode = output_mode(&args.output);
-            if mode != OutputMode::Human {
+            if mode != OutputMode::Table {
                 print_machine_output(&results, mode);
             } else if !args.output.quiet {
                 let style = Style::for_stdout();
@@ -216,7 +216,7 @@ fn main() -> ExitCode {
                         println!("removed {p}");
                     }
                 }
-            } else if output_mode(&args.output) != OutputMode::Human {
+            } else if output_mode(&args.output) != OutputMode::Table {
                 print_machine_output(&candidates, output_mode(&args.output));
             } else if !args.output.quiet {
                 let style = Style::for_stdout();
