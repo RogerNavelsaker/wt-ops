@@ -14,10 +14,10 @@ fn run(args: &[&str]) -> String {
 }
 
 #[test]
-fn legacy_json_and_new_formats() {
+fn output_formats() {
     for command in ["status", "prune"] {
         let owner = "wt-ops-nonexistent-owner-for-cli-test";
-        let json = run(&[command, "--owner", owner, "--json"]);
+        let json = run(&[command, "--owner", owner, "--format", "json"]);
         assert_eq!(json, "[]\n");
         let robot = run(&[command, "--owner", owner, "--robot"]);
         assert_eq!(
@@ -27,8 +27,8 @@ fn legacy_json_and_new_formats() {
         let toon = run(&[command, "--owner", owner, "--format", "toon"]);
         assert_eq!(toon, "ok: true\ndata: []\nerror: null\n");
         assert_eq!(
-            run(&[command, "--owner", owner, "--json", "--format", "toon"]),
-            json
+            run(&[command, "--owner", owner, "--robot", "--format", "toon"]),
+            robot
         );
     }
 }
