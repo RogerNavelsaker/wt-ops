@@ -33,6 +33,8 @@ enum Commands {
     Completions { shell: CompletionShell },
     /// Report machine-readable CLI capabilities.
     Capabilities,
+    /// Check environment prerequisites (git availability and /workspace readability).
+    Doctor,
 }
 
 #[derive(ClapArgs, Debug)]
@@ -69,8 +71,12 @@ fn run_git(args: &[&str], cwd: &Path) -> Result<String, String> {
 }
 
 fn discover_worktrees(owners: &[String]) -> Vec<PathBuf> {
+    discover_worktrees_in(Path::new(WORKSPACE_ROOT), owners)
+}
+
+fn discover_worktrees_in(root: &Path, owners: &[String]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    let Ok(owner_entries) = fs::read_dir(WORKSPACE_ROOT) else {
+    let Ok(owner_entries) = fs::read_dir(root) else {
         return paths;
     };
     for o in owner_entries.flatten() {
@@ -88,43 +94,91 @@ fn discover_worktrees(owners: &[String]) -> Vec<PathBuf> {
             if !r.path().is_dir() || r.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
-            let Ok(wt_entries) = fs::read_dir(r.path()) else {
-                continue;
-            };
-            for w in wt_entries.flatten() {
-                let wp = w.path();
-                if wp.is_dir() && wp.join(".git").exists() && w.file_name() != "main" {
-                    paths.push(wp);
-                }
-            }
+            collect_worktrees_recursive(&r.path(), &mut paths);
         }
     }
     paths.sort();
     paths
 }
 
+fn collect_worktrees_recursive(dir: &Path, paths: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        if p.join(".git").exists() {
+            if name_str != "main" {
+                paths.push(p);
+            }
+        } else {
+            collect_worktrees_recursive(&p, paths);
+        }
+    }
+}
+
+fn find_main_worktree(wt_path: &Path) -> PathBuf {
+    for ancestor in wt_path.ancestors().skip(1) {
+        let candidate = ancestor.join("main");
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
+    wt_path
+        .parent()
+        .unwrap_or(Path::new(WORKSPACE_ROOT))
+        .join("main")
+}
+
 fn inspect_wt(path: &Path) -> serde_json::Value {
-    let branch =
-        run_git(&["rev-parse", "--abbrev-ref", "HEAD"], path).unwrap_or_else(|_| "?".into());
-    let dirty = run_git(&["status", "--porcelain"], path)
-        .map(|s| !s.is_empty())
-        .unwrap_or(true);
-    let merged = run_git(
+    let mut errors = Vec::new();
+    let branch = match run_git(&["rev-parse", "--abbrev-ref", "HEAD"], path) {
+        Ok(b) => b,
+        Err(e) => {
+            errors.push(format!("branch: {e}"));
+            "?".to_owned()
+        }
+    };
+    let dirty = match run_git(&["status", "--porcelain"], path) {
+        Ok(s) => Some(!s.is_empty()),
+        Err(e) => {
+            errors.push(format!("status: {e}"));
+            None
+        }
+    };
+    let merged = match run_git(
         &["merge-base", "--is-ancestor", "HEAD", "origin/main"],
         path,
-    )
-    .is_ok();
-    serde_json::json!({
+    ) {
+        Ok(_) => Some(true),
+        Err(e) if e.is_empty() => Some(false),
+        Err(e) => {
+            errors.push(format!("merge-base: {e}"));
+            None
+        }
+    };
+    let mut obj = serde_json::json!({
         "path": path.to_string_lossy(),
         "branch": branch,
         "dirty": dirty,
         "merged_into_main": merged,
-    })
+    });
+    if !errors.is_empty() {
+        obj["errors"] = serde_json::json!(errors);
+    }
+    obj
 }
 
 fn output_mode(args: &OutputArgs) -> OutputMode {
-    // Preserve the existing human default even when stdout is redirected.
-    args.resolve_for_terminal(true)
+    args.resolve()
 }
 
 fn print_machine_output<T: serde::Serialize>(data: T, mode: OutputMode) {
@@ -175,18 +229,40 @@ fn main() -> ExitCode {
             } else if !cli.output.quiet {
                 let style = Style::for_stdout();
                 for r in &results {
-                    println!(
-                        "{} {} [{}] dirty={} merged={}",
-                        style.icon(if r["dirty"].as_bool().unwrap_or(true) {
-                            Icon::Warn
-                        } else {
-                            Icon::Ok
-                        }),
-                        r["path"].as_str().unwrap_or(""),
-                        r["branch"].as_str().unwrap_or(""),
-                        r["dirty"],
-                        r["merged_into_main"]
-                    );
+                    let has_errors = r
+                        .get("errors")
+                        .and_then(|e| e.as_array())
+                        .is_some_and(|a| !a.is_empty());
+                    let is_dirty = r["dirty"].as_bool().unwrap_or(true);
+                    let icon = if has_errors || is_dirty {
+                        Icon::Warn
+                    } else {
+                        Icon::Ok
+                    };
+                    if has_errors {
+                        let errs: Vec<&str> = r["errors"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|v| v.as_str())
+                            .collect();
+                        println!(
+                            "{} {} [{}] error: {}",
+                            style.icon(icon),
+                            r["path"].as_str().unwrap_or(""),
+                            r["branch"].as_str().unwrap_or(""),
+                            errs.join("; ")
+                        );
+                    } else {
+                        println!(
+                            "{} {} [{}] dirty={} merged={}",
+                            style.icon(icon),
+                            r["path"].as_str().unwrap_or(""),
+                            r["branch"].as_str().unwrap_or(""),
+                            r["dirty"],
+                            r["merged_into_main"]
+                        );
+                    }
                 }
             }
             ExitCode::SUCCESS
@@ -203,6 +279,7 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        Commands::Doctor => run_doctor(&cli.output),
         Commands::Prune(args) => {
             let wts = discover_worktrees(&args.owners);
             let pool = match thread_pool(args.jobs) {
@@ -214,23 +291,20 @@ fn main() -> ExitCode {
             let candidates: Vec<&serde_json::Value> = results
                 .iter()
                 .filter(|r| {
-                    !r["dirty"].as_bool().unwrap_or(true)
-                        && r["merged_into_main"].as_bool().unwrap_or(false)
+                    r["dirty"].as_bool() == Some(false)
+                        && r["merged_into_main"].as_bool() == Some(true)
                 })
                 .collect();
+            let mode = output_mode(&cli.output);
             if args.apply && args.yes {
-                for c in &candidates {
-                    if let Some(p) = c["path"].as_str() {
-                        let parent = Path::new(p)
-                            .parent()
-                            .unwrap_or(Path::new(WORKSPACE_ROOT))
-                            .join("main");
-                        let _ = run_git(&["worktree", "remove", p], &parent);
-                        println!("removed {p}");
-                    }
-                }
-            } else if output_mode(&cli.output) != OutputMode::Table {
-                print_machine_output(&candidates, output_mode(&cli.output));
+                let paths: Vec<String> = candidates
+                    .iter()
+                    .filter_map(|c| c["path"].as_str().map(str::to_owned))
+                    .collect();
+                apply_prune(&paths, mode, cli.output.quiet)
+            } else if mode != OutputMode::Table {
+                print_machine_output(&candidates, mode);
+                ExitCode::SUCCESS
             } else if !cli.output.quiet {
                 let style = Style::for_stdout();
                 println!(
@@ -250,8 +324,173 @@ fn main() -> ExitCode {
                         .collect();
                     println!("{}", table(&["Path", "Branch"], &rows));
                 }
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::SUCCESS
             }
-            ExitCode::SUCCESS
         }
+    }
+}
+
+fn run_doctor(output: &OutputArgs) -> ExitCode {
+    let git_check = Command::new("git")
+        .arg("--version")
+        .output()
+        .map_err(|e| e.to_string())
+        .and_then(|out| {
+            if out.status.success() {
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            } else {
+                Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+            }
+        });
+    let workspace_check = fs::read_dir(WORKSPACE_ROOT).map(|_| ()).map_err(|e| e.to_string());
+    let ok = git_check.is_ok() && workspace_check.is_ok();
+    let mode = output_mode(output);
+
+    if mode != OutputMode::Table {
+        if ok {
+            print_machine_output(
+                serde_json::json!({
+                    "git": git_check.as_deref().unwrap_or(""),
+                    "workspace_root": WORKSPACE_ROOT,
+                    "workspace_readable": true,
+                }),
+                mode,
+            );
+        } else {
+            let mut errs = Vec::new();
+            if let Err(e) = &git_check {
+                errs.push(format!("git: {e}"));
+            }
+            if let Err(e) = &workspace_check {
+                errs.push(format!("{WORKSPACE_ROOT}: {e}"));
+            }
+            println!(
+                "{}",
+                Envelope::<serde_json::Value>::failure("DOCTOR_FAILED", errs.join("; "))
+                    .serialize(mode)
+                    .unwrap()
+            );
+        }
+    } else if !output.quiet {
+        let style = Style::for_stdout();
+        match &git_check {
+            Ok(v) => println!("{} git: {v}", style.icon(Icon::Ok)),
+            Err(e) => println!("{} git: {e}", style.icon(Icon::Warn)),
+        }
+        match &workspace_check {
+            Ok(()) => println!("{} {WORKSPACE_ROOT}: readable", style.icon(Icon::Ok)),
+            Err(e) => println!("{} {WORKSPACE_ROOT}: {e}", style.icon(Icon::Warn)),
+        }
+    }
+
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn apply_prune(paths: &[String], mode: OutputMode, quiet: bool) -> ExitCode {
+    let mut removed = Vec::new();
+    let mut errors = Vec::new();
+
+    for p in paths {
+        let main_dir = find_main_worktree(Path::new(p));
+        match run_git(&["worktree", "remove", p], &main_dir) {
+            Ok(_) => {
+                removed.push(p.clone());
+                if mode == OutputMode::Table && !quiet {
+                    println!("removed {p}");
+                }
+            }
+            Err(err) => {
+                errors.push(format!("{p}: {err}"));
+                if mode == OutputMode::Table {
+                    eprintln!(
+                        "{}",
+                        diagnostic(
+                            DiagnosticLevel::Error,
+                            &format!("failed to remove {p}: {err}"),
+                            Style::for_stderr()
+                        )
+                    );
+                }
+            }
+        }
+    }
+
+    if mode != OutputMode::Table {
+        if errors.is_empty() {
+            print_machine_output(serde_json::json!({ "removed": removed }), mode);
+        } else {
+            println!(
+                "{}",
+                Envelope::<serde_json::Value>::failure("PRUNE_FAILED", errors.join("; "))
+                    .serialize(mode)
+                    .unwrap()
+            );
+        }
+    }
+
+    if errors.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wt-ops-test-{name}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn discovers_nested_slash_branch_worktrees() {
+        let root = temp_dir("discover");
+        let repo = root.join("owner/repo");
+        fs::create_dir_all(repo.join("main/.git")).unwrap();
+        fs::create_dir_all(repo.join("feat/x/.git")).unwrap();
+        fs::create_dir_all(repo.join("fix/nested/deep/.git")).unwrap();
+        fs::create_dir_all(repo.join(".hidden/.git")).unwrap();
+
+        let found = discover_worktrees_in(&root, &[]);
+        assert_eq!(
+            found,
+            vec![repo.join("feat/x"), repo.join("fix/nested/deep")]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_failure_returns_nonzero_exit_code() {
+        let root = temp_dir("prune-fail");
+        let missing = root.join("owner/repo/feat/missing");
+        let code = apply_prune(
+            &[missing.to_string_lossy().into_owned()],
+            OutputMode::Json,
+            true,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn piped_stdout_defaults_to_json() {
+        let mode = OutputArgs::default().resolve_for_terminal(false);
+        assert_eq!(mode, OutputMode::Json);
     }
 }
