@@ -47,8 +47,24 @@ fn generates_completions_for_supported_shells() {
 
 #[test]
 fn reports_capabilities() {
-    let output = run(&["capabilities"]);
-    let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
-    assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["data"]["tool"], "wt-ops");
+    for args in [
+        &["capabilities", "--format", "json"][..],
+        &["--format", "json", "capabilities"][..],
+        &["capabilities", "--robot"][..],
+    ] {
+        let output = run(args);
+        let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["data"]["tool"], "wt-ops");
+        assert!(parsed["data"]["commands"].is_array());
+    }
+
+    for args in [
+        &["capabilities", "--format", "table"][..],
+        &["--format", "table", "capabilities"][..],
+    ] {
+        let output = run(args);
+        assert!(output.contains("wt-ops"));
+        assert!(output.contains("status"));
+    }
 }

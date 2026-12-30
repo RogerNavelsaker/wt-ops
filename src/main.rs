@@ -1,4 +1,4 @@
-use clap::{Args as ClapArgs, CommandFactory, Parser, Subcommand};
+use clap::{Args as ClapArgs, CommandFactory, FromArgMatches, Parser, Subcommand};
 use rayon::prelude::*;
 use rhizome::capabilities::{format_capabilities, from_clap};
 use rhizome::completions::{CompletionShell, generate_completions};
@@ -17,6 +17,8 @@ const WORKSPACE_ROOT: &str = "/workspace";
     about = "Parallel worktree hygiene and cleanup companion for /workspace/<owner>/<repo>/<branch>."
 )]
 struct Cli {
+    #[command(flatten)]
+    output: OutputArgs,
     #[command(subcommand)]
     command: Commands,
 }
@@ -39,8 +41,6 @@ struct FilterArgs {
     owners: Vec<String>,
     #[arg(short, long, default_value_t = 12)]
     jobs: usize,
-    #[command(flatten)]
-    output: OutputArgs,
 }
 
 #[derive(ClapArgs, Debug)]
@@ -53,8 +53,6 @@ struct PruneArgs {
     yes: bool,
     #[arg(short, long, default_value_t = 12)]
     jobs: usize,
-    #[command(flatten)]
-    output: OutputArgs,
 }
 
 fn run_git(args: &[&str], cwd: &Path) -> Result<String, String> {
@@ -156,7 +154,12 @@ fn thread_pool(jobs: usize) -> Result<rayon::ThreadPool, ExitCode> {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let matches = Cli::command()
+        .mut_arg("robot", |a| a.global(true))
+        .mut_arg("format", |a| a.global(true))
+        .mut_arg("quiet", |a| a.global(true))
+        .get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     match cli.command {
         Commands::Status(args) => {
             let wts = discover_worktrees(&args.owners);
@@ -166,10 +169,10 @@ fn main() -> ExitCode {
             };
             let results: Vec<serde_json::Value> =
                 pool.install(|| wts.par_iter().map(|p| inspect_wt(p)).collect());
-            let mode = output_mode(&args.output);
+            let mode = output_mode(&cli.output);
             if mode != OutputMode::Table {
                 print_machine_output(&results, mode);
-            } else if !args.output.quiet {
+            } else if !cli.output.quiet {
                 let style = Style::for_stdout();
                 for r in &results {
                     println!(
@@ -194,7 +197,10 @@ fn main() -> ExitCode {
         }
         Commands::Capabilities => {
             let caps = from_clap("wt-ops", &Cli::command());
-            println!("{}", format_capabilities(&caps, OutputMode::Json).unwrap());
+            println!(
+                "{}",
+                format_capabilities(&caps, output_mode(&cli.output)).unwrap()
+            );
             ExitCode::SUCCESS
         }
         Commands::Prune(args) => {
@@ -223,9 +229,9 @@ fn main() -> ExitCode {
                         println!("removed {p}");
                     }
                 }
-            } else if output_mode(&args.output) != OutputMode::Table {
-                print_machine_output(&candidates, output_mode(&args.output));
-            } else if !args.output.quiet {
+            } else if output_mode(&cli.output) != OutputMode::Table {
+                print_machine_output(&candidates, output_mode(&cli.output));
+            } else if !cli.output.quiet {
                 let style = Style::for_stdout();
                 println!(
                     "{} Dry-run: {} clean merged worktrees eligible for prune:",
