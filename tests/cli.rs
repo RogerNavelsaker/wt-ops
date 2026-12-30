@@ -18,7 +18,10 @@ fn output_formats() {
     for command in ["status", "prune"] {
         let owner = "wt-ops-nonexistent-owner-for-cli-test";
         let json = run(&[command, "--owner", owner, "--format", "json"]);
-        assert_eq!(json, "[]\n");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            serde_json::json!({"ok": true, "data": [], "error": null})
+        );
         let robot = run(&[command, "--owner", owner, "--robot"]);
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&robot).unwrap(),
@@ -40,4 +43,12 @@ fn generates_completions_for_supported_shells() {
         assert!(output.contains("wt-ops"), "{shell}");
         assert!(output.contains("prune"), "{shell}");
     }
+}
+
+#[test]
+fn reports_capabilities() {
+    let output = run(&["capabilities"]);
+    let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["data"]["tool"], "wt-ops");
 }

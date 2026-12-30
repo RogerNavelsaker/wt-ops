@@ -1,5 +1,6 @@
 use clap::{Args as ClapArgs, CommandFactory, Parser, Subcommand};
 use rayon::prelude::*;
+use rhizome::capabilities::{format_capabilities, from_clap};
 use rhizome::completions::{CompletionShell, generate_completions};
 use rhizome::output::{Envelope, OutputArgs, OutputMode};
 use rhizome::ui::{DiagnosticLevel, Icon, Style, diagnostic, table};
@@ -28,6 +29,8 @@ enum Commands {
     Prune(PruneArgs),
     /// Generate shell completions.
     Completions { shell: CompletionShell },
+    /// Report machine-readable CLI capabilities.
+    Capabilities,
 }
 
 #[derive(ClapArgs, Debug)]
@@ -128,8 +131,7 @@ fn output_mode(args: &OutputArgs) -> OutputMode {
 
 fn print_machine_output<T: serde::Serialize>(data: T, mode: OutputMode) {
     match mode {
-        OutputMode::Json => println!("{}", serde_json::to_string_pretty(&data).unwrap()),
-        OutputMode::Robot | OutputMode::Toon => {
+        OutputMode::Json | OutputMode::Robot | OutputMode::Toon => {
             println!("{}", Envelope::success(data).serialize(mode).unwrap());
         }
         OutputMode::Table => unreachable!(),
@@ -188,6 +190,11 @@ fn main() -> ExitCode {
         }
         Commands::Completions { shell } => {
             generate_completions(&mut Cli::command(), shell, &mut std::io::stdout());
+            ExitCode::SUCCESS
+        }
+        Commands::Capabilities => {
+            let caps = from_clap("wt-ops", &Cli::command());
+            println!("{}", format_capabilities(&caps, OutputMode::Json).unwrap());
             ExitCode::SUCCESS
         }
         Commands::Prune(args) => {
