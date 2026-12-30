@@ -2,7 +2,7 @@ use clap::{Args as ClapArgs, CommandFactory, FromArgMatches, Parser, Subcommand}
 use rayon::prelude::*;
 use rhizome::capabilities::{format_capabilities, from_clap};
 use rhizome::completions::{CompletionShell, generate_completions};
-use rhizome::output::{Envelope, OutputArgs, OutputMode};
+use rhizome::output::{Envelope, ErrorCode, OutputArgs, OutputMode, emit_failure};
 use rhizome::ui::{DiagnosticLevel, Icon, Style, diagnostic, table};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -70,8 +70,14 @@ fn run_git(args: &[&str], cwd: &Path) -> Result<String, String> {
     }
 }
 
+fn workspace_root() -> PathBuf {
+    std::env::var_os("WT_OPS_WORKSPACE_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(WORKSPACE_ROOT))
+}
+
 fn discover_worktrees(owners: &[String]) -> Vec<PathBuf> {
-    discover_worktrees_in(Path::new(WORKSPACE_ROOT), owners)
+    discover_worktrees_in(&workspace_root(), owners)
 }
 
 fn discover_worktrees_in(root: &Path, owners: &[String]) -> Vec<PathBuf> {
@@ -92,6 +98,9 @@ fn discover_worktrees_in(root: &Path, owners: &[String]) -> Vec<PathBuf> {
         };
         for r in repo_entries.flatten() {
             if !r.path().is_dir() || r.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if r.path().join(".git").exists() {
                 continue;
             }
             collect_worktrees_recursive(&r.path(), &mut paths);
@@ -116,7 +125,7 @@ fn collect_worktrees_recursive(dir: &Path, paths: &mut Vec<PathBuf>) {
             continue;
         }
         if p.join(".git").exists() {
-            if name_str != "main" {
+            if name_str != "main" && name_str != "master" {
                 paths.push(p);
             }
         } else {
@@ -126,16 +135,40 @@ fn collect_worktrees_recursive(dir: &Path, paths: &mut Vec<PathBuf>) {
 }
 
 fn find_main_worktree(wt_path: &Path) -> PathBuf {
-    for ancestor in wt_path.ancestors().skip(1) {
-        let candidate = ancestor.join("main");
-        if candidate.is_dir() {
-            return candidate;
+    if let Ok(out) = run_git(&["worktree", "list", "--porcelain"], wt_path) {
+        for line in out.lines() {
+            if let Some(path) = line.strip_prefix("worktree ") {
+                return PathBuf::from(path);
+            }
+        }
+    }
+    if let Ok(common_dir) = run_git(&["rev-parse", "--git-common-dir"], wt_path) {
+        let p = PathBuf::from(&common_dir);
+        let abs = if p.is_absolute() { p } else { wt_path.join(p) };
+        if abs.file_name().is_some_and(|n| n == ".git")
+            && let Some(parent) = abs.parent()
+        {
+            return parent.to_path_buf();
         }
     }
     wt_path
         .parent()
         .unwrap_or(Path::new(WORKSPACE_ROOT))
         .join("main")
+}
+
+fn default_remote_branch(path: &Path) -> String {
+    if let Ok(sym) = run_git(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], path)
+        && !sym.is_empty()
+    {
+        return sym;
+    }
+    for candidate in ["origin/main", "origin/master"] {
+        if run_git(&["rev-parse", "--verify", "--quiet", candidate], path).is_ok() {
+            return candidate.to_owned();
+        }
+    }
+    "origin/main".to_owned()
 }
 
 fn inspect_wt(path: &Path) -> serde_json::Value {
@@ -154,8 +187,9 @@ fn inspect_wt(path: &Path) -> serde_json::Value {
             None
         }
     };
+    let default_branch = default_remote_branch(path);
     let merged = match run_git(
-        &["merge-base", "--is-ancestor", "HEAD", "origin/main"],
+        &["merge-base", "--is-ancestor", "HEAD", &default_branch],
         path,
     ) {
         Ok(_) => Some(true),
@@ -181,7 +215,10 @@ fn output_mode(args: &OutputArgs) -> OutputMode {
     args.resolve()
 }
 
-fn print_machine_output<T: serde::Serialize>(data: T, mode: OutputMode) {
+fn print_machine_output<T: serde::Serialize>(data: T, mode: OutputMode, quiet: bool) {
+    if quiet {
+        return;
+    }
     match mode {
         OutputMode::Json | OutputMode::Robot | OutputMode::Toon => {
             println!("{}", Envelope::success(data).serialize(mode).unwrap());
@@ -223,9 +260,34 @@ fn main() -> ExitCode {
             };
             let results: Vec<serde_json::Value> =
                 pool.install(|| wts.par_iter().map(|p| inspect_wt(p)).collect());
+            let all_errors: Vec<String> = results
+                .iter()
+                .filter_map(|r| {
+                    let path = r["path"].as_str().unwrap_or("");
+                    let errs: Vec<&str> = r
+                        .get("errors")
+                        .and_then(|e| e.as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str())
+                        .collect();
+                    if errs.is_empty() {
+                        None
+                    } else {
+                        Some(format!("{path}: {}", errs.join("; ")))
+                    }
+                })
+                .collect();
+            let has_any_errors = !all_errors.is_empty();
             let mode = output_mode(&cli.output);
             if mode != OutputMode::Table {
-                print_machine_output(&results, mode);
+                if has_any_errors {
+                    if !cli.output.quiet {
+                        let _ = emit_failure(mode, ErrorCode::CommandFailed, all_errors.join("; "), cli.output.quiet);
+                    }
+                } else {
+                    print_machine_output(&results, mode, cli.output.quiet);
+                }
             } else if !cli.output.quiet {
                 let style = Style::for_stdout();
                 for r in &results {
@@ -265,7 +327,11 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            ExitCode::SUCCESS
+            if has_any_errors {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Commands::Completions { shell } => {
             generate_completions(&mut Cli::command(), shell, &mut std::io::stdout());
@@ -303,7 +369,7 @@ fn main() -> ExitCode {
                     .collect();
                 apply_prune(&paths, mode, cli.output.quiet)
             } else if mode != OutputMode::Table {
-                print_machine_output(&candidates, mode);
+                print_machine_output(&candidates, mode, cli.output.quiet);
                 ExitCode::SUCCESS
             } else if !cli.output.quiet {
                 let style = Style::for_stdout();
@@ -344,7 +410,8 @@ fn run_doctor(output: &OutputArgs) -> ExitCode {
                 Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
             }
         });
-    let workspace_check = fs::read_dir(WORKSPACE_ROOT).map(|_| ()).map_err(|e| e.to_string());
+    let root = workspace_root();
+    let workspace_check = fs::read_dir(&root).map(|_| ()).map_err(|e| e.to_string());
     let ok = git_check.is_ok() && workspace_check.is_ok();
     let mode = output_mode(output);
 
@@ -353,25 +420,21 @@ fn run_doctor(output: &OutputArgs) -> ExitCode {
             print_machine_output(
                 serde_json::json!({
                     "git": git_check.as_deref().unwrap_or(""),
-                    "workspace_root": WORKSPACE_ROOT,
+                    "workspace_root": root.to_string_lossy(),
                     "workspace_readable": true,
                 }),
                 mode,
+                output.quiet,
             );
-        } else {
+        } else if !output.quiet {
             let mut errs = Vec::new();
             if let Err(e) = &git_check {
                 errs.push(format!("git: {e}"));
             }
             if let Err(e) = &workspace_check {
-                errs.push(format!("{WORKSPACE_ROOT}: {e}"));
+                errs.push(format!("{}: {e}", root.display()));
             }
-            println!(
-                "{}",
-                Envelope::<serde_json::Value>::failure("DOCTOR_FAILED", errs.join("; "))
-                    .serialize(mode)
-                    .unwrap()
-            );
+            let _ = emit_failure(mode, ErrorCode::CommandFailed, errs.join("; "), output.quiet);
         }
     } else if !output.quiet {
         let style = Style::for_stdout();
@@ -380,8 +443,8 @@ fn run_doctor(output: &OutputArgs) -> ExitCode {
             Err(e) => println!("{} git: {e}", style.icon(Icon::Warn)),
         }
         match &workspace_check {
-            Ok(()) => println!("{} {WORKSPACE_ROOT}: readable", style.icon(Icon::Ok)),
-            Err(e) => println!("{} {WORKSPACE_ROOT}: {e}", style.icon(Icon::Warn)),
+            Ok(()) => println!("{} {}: readable", style.icon(Icon::Ok), root.display()),
+            Err(e) => println!("{} {}: {e}", style.icon(Icon::Warn), root.display()),
         }
     }
 
@@ -421,16 +484,11 @@ fn apply_prune(paths: &[String], mode: OutputMode, quiet: bool) -> ExitCode {
         }
     }
 
-    if mode != OutputMode::Table {
+    if mode != OutputMode::Table && !quiet {
         if errors.is_empty() {
-            print_machine_output(serde_json::json!({ "removed": removed }), mode);
+            print_machine_output(serde_json::json!({ "removed": removed }), mode, quiet);
         } else {
-            println!(
-                "{}",
-                Envelope::<serde_json::Value>::failure("PRUNE_FAILED", errors.join("; "))
-                    .serialize(mode)
-                    .unwrap()
-            );
+            let _ = emit_failure(mode, ErrorCode::CommandFailed, errors.join("; "), quiet);
         }
     }
 
