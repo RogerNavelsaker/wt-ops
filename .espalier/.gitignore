@@ -1,0 +1,12 @@
+*
+!README.md
+!.gitignore
+!specs.jsonl
+!plans.jsonl
+!events.jsonl
+!receipts.jsonl
+!attachments.jsonl
+!docs/
+!docs/**
+!templates/
+!templates/**

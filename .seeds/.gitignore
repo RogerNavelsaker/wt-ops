@@ -2,3 +2,5 @@
 *.tmp.*
 *.lock.stale.*
 *.bak
+lock
+index.db*
